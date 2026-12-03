@@ -53,8 +53,13 @@ fn held_entry(held: &mut VecDeque<Pending>, base: u64, seq: u64) -> Option<&mut 
 /// Entries held at once before the oldest is emitted.
 const DEFAULT_MAX_OPEN: usize = 10_000;
 
-/// The line Amazon RDS writes after an entry it cut short.
+/// The line Amazon RDS writes where it cut the log short.
 const TRUNCATED: &str = "[Your log message was truncated]";
+
+/// Whether `line` is the RDS truncation marker. RDS puts a space in front of it.
+pub(super) fn is_truncation_marker(line: &str) -> bool {
+    line.trim() == TRUNCATED
+}
 
 /// Which field of a held entry a tab-indented continuation line extends.
 #[derive(Debug, Clone, Copy)]
@@ -390,8 +395,7 @@ impl<R: BufRead> StderrDecoder<R> {
             self.continue_field(rest, line);
             return;
         }
-        // RDS puts a space in front of it.
-        if line.trim() == TRUNCATED {
+        if is_truncation_marker(line) {
             // Amazon RDS cuts a very long entry and says so on a line of its own; the rest
             // of the entry (CONTEXT, STATEMENT) still follows.
             self.stats.truncated += 1;
@@ -430,7 +434,7 @@ impl<R: BufRead> StderrDecoder<R> {
             Parsed::BadUtf8 { pid } => self.skip_line("line is not valid UTF-8", *pid, None),
             Parsed::Tab => self.continue_field(&line[1..], line),
             Parsed::Entry { parsed, record } => {
-                if line.trim() == TRUNCATED {
+                if is_truncation_marker(line) {
                     self.stats.truncated += 1;
                 } else if let Some(record) = record.take() {
                     let parsed = std::mem::replace(parsed, Err(String::new()));
