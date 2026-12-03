@@ -3,7 +3,7 @@
 //! Supported: this is the connector tested against a real account.
 
 use std::{
-    io::{Read as _, Write as _},
+    io::{Read, Write as _},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -32,6 +32,10 @@ const WHOLE_MARKER: &str = "whole";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Portions fetched for one file before giving up (a guard against a marker that never ends).
 const MAX_PORTIONS: u32 = 1_000_000;
+/// The line RDS ends a portion with when the portion ran into the 1 MB response limit.
+const CUT_MARKER: &[u8] = b"[Your log message was truncated]";
+/// Lines RDS puts in a portion when the request names no number.
+const DEFAULT_LINES: u32 = 10_000;
 
 /// Files downloaded at the same time unless told otherwise.
 pub const DEFAULT_JOBS: usize = 4;
@@ -291,6 +295,8 @@ struct Job {
 struct Halt<'a> {
     stop: &'a AtomicBool,
     failed: &'a AtomicUsize,
+    /// Set once a whole-file download could not start: the files after it use portions.
+    portions_only: &'a AtomicBool,
 }
 
 impl Halt<'_> {
@@ -314,6 +320,9 @@ enum Event {
         job: usize,
         error: FetchError,
     },
+    /// A line for stderr. Only the thread that owns the sink prints: the command holds the
+    /// stderr lock on that thread, so a worker that printed would wait for it forever.
+    Note(String),
 }
 
 impl AwsRds {
@@ -330,12 +339,14 @@ impl AwsRds {
             instance,
             jobs: DEFAULT_JOBS,
             progress: false,
-            whole_files: false,
+            whole_files: true,
             endpoint: None,
         }
     }
 
-    /// Downloads each file whose hour has ended in one signed request, not portion by portion.
+    /// Whether each file whose hour has ended is downloaded in one signed request (the default).
+    ///
+    /// Such a download that cannot start falls back to portions for the rest of the fetch.
     #[must_use]
     pub fn with_whole_files(mut self, whole_files: bool) -> Self {
         self.whole_files = whole_files;
@@ -403,7 +414,7 @@ impl AwsRds {
         Ok(files)
     }
 
-    fn portion(&self, file: &str, marker: &str) -> Result<Portion, FetchError> {
+    fn portion(&self, file: &str, marker: &str, lines: Option<u32>) -> Result<Portion, FetchError> {
         let mut args = self.base("rds", "download-db-log-file-portion");
         args.extend([
             "--db-instance-identifier".to_owned(),
@@ -414,6 +425,9 @@ impl AwsRds {
             marker.to_owned(),
             "--no-paginate".to_owned(),
         ]);
+        if let Some(lines) = lines {
+            args.extend(["--number-of-lines".to_owned(), lines.to_string()]);
+        }
         let out = self.call(&args, "rds download-db-log-file-portion")?;
         serde_json::from_slice(&out).map_err(|e| FetchError::Output {
             provider: "aws-rds",
@@ -520,6 +534,7 @@ impl AwsRds {
         let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let failed = AtomicUsize::new(usize::MAX);
+        let portions_only = AtomicBool::new(!self.whole_files);
         let (tx, rx) = mpsc::sync_channel::<Event>(workers * 2);
         let mut wrote = vec![false; jobs.len()];
         let mut finished = 0;
@@ -529,11 +544,16 @@ impl AwsRds {
             for _ in 0..workers {
                 let tx = tx.clone();
                 let (next, stop, failed) = (&next, &stop, &failed);
+                let portions_only = &portions_only;
                 scope.spawn(move || {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(job) = jobs.get(index) else { break };
-                        let halt = Halt { stop, failed };
+                        let halt = Halt {
+                            stop,
+                            failed,
+                            portions_only,
+                        };
                         if halt.stops(index) {
                             break;
                         }
@@ -571,6 +591,7 @@ impl AwsRds {
                                 continue;
                             }
                             summary.bytes += text.len() as u64;
+                            summary.truncated += u64::from(ends_cut(&text));
                             wrote[job] = true;
                         }
                         state.insert(format!("marker:{}", spec.name), marker);
@@ -599,6 +620,7 @@ impl AwsRds {
                         }
                     }
                     Event::Failed { job, error } => keep_first(&mut failure, job, error),
+                    Event::Note(line) => say(&line),
                 }
             }
         });
@@ -619,16 +641,43 @@ impl AwsRds {
         tx: &SyncSender<Event>,
         halt: &Halt<'_>,
     ) -> Result<bool, FetchError> {
-        if self.whole_files && job.marker == "0" && ends_before(&job.name, Timestamp::now()) {
-            return self.download_whole(index, job, tx, halt);
+        if job.marker == "0"
+            && ends_before(&job.name, Timestamp::now())
+            && !halt.portions_only.load(Ordering::Relaxed)
+        {
+            match self.open_whole(job) {
+                Ok(body) => return Self::stream_whole(index, job, body, tx, halt),
+                Err(error) => {
+                    if !halt.portions_only.swap(true, Ordering::Relaxed) {
+                        let why = match &error {
+                            FetchError::Output { detail, .. } => detail.clone(),
+                            other => other.to_string(),
+                        };
+                        let note = format!(
+                            "note: whole-file download is not available ({why}); \
+                             fetching portion by portion"
+                        );
+                        if tx.send(Event::Note(note)).is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
         }
         let mut marker = job.marker.clone();
+        let mut lines = None;
         for _ in 0..MAX_PORTIONS {
             if halt.stops(index) {
                 return Ok(false);
             }
-            let portion = self.portion(&job.name, &marker)?;
+            let portion = self.portion(&job.name, &marker, lines)?;
             let text = portion.log_file_data.unwrap_or_default().into_bytes();
+            if ends_cut(&text) && lines != Some(1) {
+                // The returned marker skips the text past the cut: ask for the same range again
+                // in half as many lines, and keep that size for the rest of the file.
+                lines = Some((lines.unwrap_or(DEFAULT_LINES) / 2).max(1));
+                continue;
+            }
             let next = portion.marker.unwrap_or_else(|| marker.clone());
             if portion.additional_data_pending && next == marker {
                 // More data is promised but the marker stands still: stop before repeating text.
@@ -654,15 +703,9 @@ impl AwsRds {
         Ok(true)
     }
 
-    /// Downloads one finished file with a single signed `DownloadCompleteDBLogFile` request and
-    /// hands it on in chunks. `Ok(false)` means it stopped early because another file failed.
-    fn download_whole(
-        &self,
-        index: usize,
-        job: &Job,
-        tx: &SyncSender<Event>,
-        halt: &Halt<'_>,
-    ) -> Result<bool, FetchError> {
+    /// Starts a single signed `DownloadCompleteDBLogFile` request for one finished file and
+    /// returns its body. Nothing has reached the sink when this fails.
+    fn open_whole(&self, job: &Job) -> Result<ureq::BodyReader<'static>, FetchError> {
         let fail = |detail: String| FetchError::Output {
             provider: "aws-rds",
             what: "DownloadCompleteDBLogFile",
@@ -721,7 +764,23 @@ impl AwsRds {
                 Err(error) => return Err(fail(format!("{}: {error}", job.name))),
             }
         };
-        let mut body = response.into_body().into_reader();
+        Ok(response.into_body().into_reader())
+    }
+
+    /// Hands a whole file's body on in chunks. `Ok(false)` means it stopped early because another
+    /// file failed.
+    fn stream_whole(
+        index: usize,
+        job: &Job,
+        mut body: impl Read,
+        tx: &SyncSender<Event>,
+        halt: &Halt<'_>,
+    ) -> Result<bool, FetchError> {
+        let fail = |detail: String| FetchError::Output {
+            provider: "aws-rds",
+            what: "DownloadCompleteDBLogFile",
+            detail,
+        };
         let mut buffer = vec![0_u8; CHUNK];
         loop {
             if halt.stops(index) {
@@ -749,6 +808,11 @@ impl AwsRds {
         };
         Ok(tx.send(done).is_ok())
     }
+}
+
+/// Whether a response ends with the marker RDS appends when it cut the response at 1 MB.
+fn ends_cut(text: &[u8]) -> bool {
+    text.trim_ascii_end().ends_with(CUT_MARKER)
 }
 
 /// Keeps the failure of the file that comes first in the list.

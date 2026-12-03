@@ -20,6 +20,7 @@ fn provider(fake: &FakeCli) -> AwsRds {
         None,
     )
     .with_retry_delay(Duration::ZERO)
+    .with_whole_files(false)
 }
 
 fn request() -> Request {
@@ -44,6 +45,72 @@ fn portion(data: &str, marker: &str, pending: bool) -> String {
         r#"{{"LogFileData":{},"Marker":"{marker}","AdditionalDataPending":{pending}}}"#,
         serde_json::to_string(data).unwrap()
     )
+}
+
+const CUT: &str = " [Your log message was truncated]\n";
+
+#[test]
+fn a_cut_portion_is_asked_for_again_in_fewer_lines() {
+    let name = "error/postgresql.log.2026-10-14-10";
+    let fake = FakeCli::new("aws-cut-retry")
+        .on(
+            &["describe-db-log-files"],
+            vec![Reply::Out(list(&[(name, 1_000, 30)]))],
+        )
+        .on(
+            &["--marker 0 --no-paginate --number-of-lines 5000"],
+            vec![Reply::Out(portion("one\ntwo\n", "1:8", true))],
+        )
+        .on(
+            &["--marker 0 --no-paginate"],
+            vec![Reply::Out(portion(
+                &format!("one\ntw\n{CUT}"),
+                "9:99",
+                true,
+            ))],
+        )
+        .on(
+            &["--marker 1:8 --no-paginate --number-of-lines 5000"],
+            vec![Reply::Out(portion("three\n", "1:14", false))],
+        );
+    let mut sink = MemorySink::default();
+    let summary = provider(&fake)
+        .fetch(&request(), &mut sink, &mut ProviderState::new())
+        .unwrap();
+    assert_eq!(
+        sink.files["error_postgresql.log.2026-10-14-10"],
+        b"one\ntwo\nthree\n"
+    );
+    assert_eq!(summary.truncated, 0);
+}
+
+#[test]
+fn a_single_line_over_the_limit_is_kept_cut_and_counted() {
+    let name = "error/postgresql.log.2026-10-14-10";
+    let cut = format!("a very long li\n{CUT}");
+    let fake = FakeCli::new("aws-cut-line")
+        .on(
+            &["describe-db-log-files"],
+            vec![Reply::Out(list(&[(name, 1_000, 30)]))],
+        )
+        .on(
+            &["--marker 0 --no-paginate"],
+            vec![Reply::Out(portion(&cut, "1:1", false))],
+        );
+    let mut sink = MemorySink::default();
+    let summary = provider(&fake)
+        .fetch(&request(), &mut sink, &mut ProviderState::new())
+        .unwrap();
+    assert_eq!(
+        sink.files["error_postgresql.log.2026-10-14-10"],
+        cut.as_bytes()
+    );
+    assert_eq!(summary.truncated, 1);
+    let calls = fake.calls();
+    assert!(
+        calls.last().unwrap().ends_with("--number-of-lines 1"),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -529,28 +596,40 @@ mod whole_files {
     }
 
     #[test]
-    fn a_refused_request_names_the_permission_to_grant() {
+    fn a_refused_request_falls_back_to_portions_for_every_file() {
         let fake = FakeCli::new("aws-whole-403")
             .on(
                 &["describe-db-log-files"],
-                vec![Reply::Out(list(&[(
-                    "log/postgresql.log.2026-10-14-10",
-                    1_000,
-                    5,
-                )]))],
+                vec![Reply::Out(list(&[
+                    ("log/postgresql.log.2026-10-14-10", 1_000, 5),
+                    ("log/postgresql.log.2026-10-14-11", 2_000, 5),
+                ]))],
             )
-            .on(&["configure export-credentials"], vec![credentials()]);
+            .on(&["configure export-credentials"], vec![credentials()])
+            .on(
+                &["2026-10-14-10 --marker 0 --no-paginate"],
+                vec![Reply::Out(portion("ten\n", "1:4", false))],
+            )
+            .on(
+                &["2026-10-14-11 --marker 0 --no-paginate"],
+                vec![Reply::Out(portion("eleven\n", "1:7", false))],
+            );
         let server = endpoint(vec![(403, Vec::new())]);
-        let error = provider(&fake)
+        let mut sink = MemorySink::default();
+        let mut state = ProviderState::new();
+        provider(&fake)
             .with_whole_files(true)
+            .with_jobs(1)
             .with_endpoint(server.base.clone())
-            .fetch(
-                &request(),
-                &mut MemorySink::default(),
-                &mut ProviderState::new(),
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("rds:DownloadCompleteDBLogFile"), "{error}");
+            .fetch(&request(), &mut sink, &mut state)
+            .unwrap();
+        assert_eq!(sink.files["log_postgresql.log.2026-10-14-10"], b"ten\n");
+        assert_eq!(sink.files["log_postgresql.log.2026-10-14-11"], b"eleven\n");
+        assert_eq!(state["marker:log/postgresql.log.2026-10-14-10"], "1:4");
+        assert_eq!(
+            server.seen.lock().unwrap().len(),
+            1,
+            "the second file does not try the refused request again"
+        );
     }
 }

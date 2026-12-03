@@ -116,6 +116,8 @@ pub struct Summary {
     pub bytes: u64,
     /// Files that were started again because the vendor's copy shrank.
     pub restarted: Vec<String>,
+    /// Responses the vendor cut at its size limit; the text past each cut was not fetched.
+    pub truncated: u64,
 }
 
 /// One vendor.

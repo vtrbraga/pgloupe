@@ -119,6 +119,7 @@ impl LogProvider for Heroku {
             files,
             bytes,
             restarted: Vec::new(),
+            truncated: 0,
         })
     }
 }
