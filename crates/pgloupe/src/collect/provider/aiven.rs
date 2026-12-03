@@ -155,6 +155,7 @@ impl LogProvider for Aiven {
             files,
             bytes,
             restarted: Vec::new(),
+            truncated: 0,
         })
     }
 }

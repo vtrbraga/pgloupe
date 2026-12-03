@@ -514,8 +514,8 @@ Options:
           
           [default: 4]
 
-      --whole-files
-          Download each finished hourly file in one signed request (`aws-rds`; experimental)
+      --no-whole-files
+          Download finished hourly files portion by portion, not in one signed request (`aws-rds`)
 
       --conn <CONN>
           Connection for `--provider sql`
@@ -862,8 +862,8 @@ Options:
           
           [default: 4]
 
-      --whole-files
-          Download each finished hourly file in one signed request (`aws-rds`; experimental)
+      --no-whole-files
+          Download finished hourly files portion by portion, not in one signed request (`aws-rds`)
 
       --since <SINCE>
           How far back to fetch logs (see `logs fetch --since`)
@@ -943,8 +943,8 @@ Options:
           
           [default: 4]
 
-      --whole-files
-          Download each finished hourly file in one signed request (`aws-rds`; experimental)
+      --no-whole-files
+          Download finished hourly files portion by portion, not in one signed request (`aws-rds`)
 
       --interval <INTERVAL>
           Time between updates (`30s`, `5m`, `1h`)

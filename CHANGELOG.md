@@ -5,6 +5,15 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `aws-rds` downloads each finished hourly file in one signed request by default; `--no-whole-files` keeps the portion-by-portion download. When the request cannot start (no region, no `rds:DownloadCompleteDBLogFile` permission, an AWS CLI without `configure export-credentials`), the fetch says so once and uses portions. `--whole-files` is still accepted.
+
+### Fixed
+
+- Portion downloads from Amazon RDS no longer lose the text past the 1 MB response limit: a cut portion is asked for again in fewer lines. A single line over the limit is still cut, and the fetch warns with the count.
+- Prefix inference no longer counts Amazon RDS truncation markers as unmatched lines, so a log with many of them keeps its inferred `log_line_prefix`.
+
 ## [0.1.4] - 2026-11-21
 
 ### Added

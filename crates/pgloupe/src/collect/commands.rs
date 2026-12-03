@@ -260,8 +260,11 @@ pub struct TargetArgs {
     /// Files downloaded at the same time (`aws-rds`; 1 to 16).
     #[arg(long, default_value = "4", value_parser = clap::value_parser!(u8).range(1..=16))]
     jobs: u8,
-    /// Download each finished hourly file in one signed request (`aws-rds`; experimental).
-    #[arg(long)]
+    /// Download finished hourly files portion by portion, not in one signed request (`aws-rds`).
+    #[arg(long, overrides_with = "whole_files")]
+    no_whole_files: bool,
+    /// Accepted for scripts written when whole-file downloads were opt-in.
+    #[arg(long, hide = true, overrides_with = "no_whole_files")]
     whole_files: bool,
 }
 
@@ -363,7 +366,7 @@ pub fn build_provider(
                 args.profile.clone(),
             )
             .with_jobs(usize::from(args.jobs))
-            .with_whole_files(args.whole_files)
+            .with_whole_files(args.whole_files || !args.no_whole_files)
             .with_progress(progress),
         ),
         ProviderKind::AwsCloudwatch => {
@@ -456,6 +459,14 @@ pub fn fetch_with(
         writeln!(
             err,
             "note: {name} is smaller than before (rotated?); fetched again from the start"
+        )?;
+    }
+    if summary.truncated > 0 {
+        writeln!(
+            err,
+            "warning: RDS cut {} portion(s) at its 1 MB response limit, each a single line over \
+             that size; the rest of those lines is missing",
+            summary.truncated
         )?;
     }
     writeln!(

@@ -144,6 +144,84 @@ fn fetched_rds_logs_are_analyzed_with_the_inferred_prefix_and_reruns_continue() 
 }
 
 #[test]
+fn a_fetch_falls_back_to_portions_and_says_how_many_rds_cut() {
+    // RDS ends a capped response with the marker on a line of its own. Every size asked for
+    // comes back cut, as it does for a single line over the limit.
+    let cut = "2026-10-14 10:20:09 UTC::@:[42]:LOG:  one\n [Your log message was truncated]\n";
+    let fake = FakeCli::new("fetch-aws-cut")
+        .on(
+            &["sts get-caller-identity"],
+            vec![Reply::Out("{}".to_owned())],
+        )
+        .on(
+            &["--version"],
+            vec![Reply::Out("aws-cli/2.17\n".to_owned())],
+        )
+        .on(
+            &["describe-db-log-files"],
+            vec![Reply::Out(list(&[(
+                "error/postgresql.log.2026-10-14-10",
+                5_000,
+                4_096,
+            )]))],
+        )
+        .on(
+            &["configure export-credentials"],
+            vec![Reply::Fail {
+                code: 255,
+                stderr: "not signed in".to_owned(),
+            }],
+        )
+        .on(
+            &["--marker 0 --no-paginate"],
+            vec![Reply::Out(portion(cut, "1:1", false))],
+        );
+    let program = fake.program();
+    let fetch = |label: &str, extra: &[&str]| {
+        let dir = scratch(label);
+        let mut args = vec![
+            "logs",
+            "fetch",
+            "--provider",
+            "aws-rds",
+            "--instance",
+            "prod",
+            "--region",
+            "eu-west-1",
+            "--bin",
+            program.to_str().unwrap(),
+            "--since",
+            "2026-10-14",
+            "--out",
+            dir.to_str().unwrap(),
+        ];
+        args.extend(extra);
+        let out = run(&args, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        // What RDS did return is kept as it came.
+        assert_eq!(
+            fs::read_to_string(dir.join("error_postgresql.log.2026-10-14-10")).unwrap(),
+            cut
+        );
+        stderr
+    };
+    let stderr = fetch("aws-cut", &[]);
+    assert!(
+        stderr.contains("note: whole-file download is not available"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("fetching portion by portion"), "{stderr}");
+    assert!(
+        stderr.contains("warning: RDS cut 1 portion(s) at its 1 MB response limit"),
+        "{stderr}"
+    );
+    let stderr = fetch("aws-cut-portions", &["--no-whole-files"]);
+    assert!(!stderr.contains("whole-file"), "{stderr}");
+    assert!(stderr.contains("warning: RDS cut 1 portion(s)"), "{stderr}");
+}
+
+#[test]
 fn a_missing_aws_cli_and_a_missing_instance_fail_with_the_fix() {
     let dir = scratch("missing");
     let out = run(

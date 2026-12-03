@@ -5,6 +5,7 @@ use jiff::{Timestamp, tz::Offset};
 use super::{
     prefix::{Prefix, RDS_FULL_PREFIX, leading_timestamp_escape},
     record::{LogRecord, Severity},
+    stderr::is_truncation_marker,
 };
 
 /// Lines examined when inferring.
@@ -49,7 +50,7 @@ const LABELS: [&str; 14] = [
 pub struct Inference {
     /// The accepted prefix, if one matched enough of the sample.
     pub prefix: Option<String>,
-    /// Sample lines examined (continuation and blank lines excluded).
+    /// Sample lines examined (continuation lines, blank lines and RDS truncation markers excluded).
     pub sampled: usize,
     /// The best candidate and how many sample lines it matched.
     pub best: Option<(String, usize)>,
@@ -67,7 +68,7 @@ pub fn infer_prefix(lines: &[String], fallback: Option<Offset>) -> Inference {
     let sample: Vec<&str> = lines
         .iter()
         .map(String::as_str)
-        .filter(|line| !line.is_empty() && !line.starts_with('\t'))
+        .filter(|line| !line.is_empty() && !line.starts_with('\t') && !is_truncation_marker(line))
         .take(SAMPLE_LINES)
         .collect();
     // Candidates composed from the observed timestamp shape come first: on a tie they are the
@@ -237,6 +238,27 @@ mod tests {
         let result = infer_prefix(&sample, None);
         assert_eq!(result.sampled, 2);
         assert!(result.prefix.is_some());
+    }
+
+    #[test]
+    fn rds_truncation_markers_are_not_sampled() {
+        // One marker per entry: counted as sample lines, the markers would be half the sample.
+        let sample: Vec<String> = (0..10)
+            .flat_map(|i| {
+                [
+                    format!(
+                        "2026-01-01 00:00:{i:02} UTC:10.0.0.1(50000):app@appdb:[{}]:LOG:  plan:",
+                        100 + i
+                    ),
+                    "\tQuery Text: SELECT c0, c1".to_owned(),
+                    " [Your log message was truncated]".to_owned(),
+                ]
+            })
+            .collect();
+        let result = infer_prefix(&sample, None);
+        assert_eq!(result.prefix.as_deref(), Some("%t:%r:%u@%d:[%p]:"));
+        assert_eq!(result.sampled, 10);
+        assert_eq!(result.unmatched, Vec::<String>::new());
     }
 
     #[test]
